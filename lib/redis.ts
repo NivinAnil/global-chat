@@ -68,6 +68,9 @@ export interface Message {
   name: string;
   message: string;
   timestamp: number;
+  userId?: string;
+  initials?: string;
+  avatarColor?: string;
 }
 
 const MESSAGES_KEY = 'chat:messages';
@@ -158,6 +161,64 @@ export async function clearMessages(): Promise<void> {
   } catch (error) {
     console.error('Error clearing messages from Redis:', error);
     throw error;
+  }
+}
+
+// Session Management Functions
+export interface SessionData {
+  socketId: string;
+  connectedAt: number;
+  name: string;
+}
+
+export async function addActiveSession(userId: string, socketId: string, name: string): Promise<void> {
+  try {
+    const sessionKey = `${SESSION_KEY_PREFIX}${userId}`;
+    const sessionData: SessionData = {
+      socketId,
+      connectedAt: Date.now(),
+      name,
+    };
+    await redis.set(sessionKey, JSON.stringify(sessionData));
+    await redis.expire(sessionKey, SESSION_TTL);
+  } catch (error) {
+    console.error('Error adding active session:', error);
+    throw error;
+  }
+}
+
+export async function removeActiveSession(userId: string): Promise<void> {
+  try {
+    const sessionKey = `${SESSION_KEY_PREFIX}${userId}`;
+    await redis.del(sessionKey);
+  } catch (error) {
+    console.error('Error removing active session:', error);
+    throw error;
+  }
+}
+
+export async function isUserActive(userId: string): Promise<boolean> {
+  try {
+    const sessionKey = `${SESSION_KEY_PREFIX}${userId}`;
+    const session = await redis.get<string>(sessionKey);
+    return !!session;
+  } catch (error) {
+    console.error('Error checking if user is active:', error);
+    return false;
+  }
+}
+
+export async function getUserSession(userId: string): Promise<SessionData | null> {
+  try {
+    const sessionKey = `${SESSION_KEY_PREFIX}${userId}`;
+    const session = await redis.get<string>(sessionKey);
+    if (!session) {
+      return null;
+    }
+    return JSON.parse(session) as SessionData;
+  } catch (error) {
+    console.error('Error getting user session:', error);
+    return null;
   }
 }
 

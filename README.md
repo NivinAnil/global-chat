@@ -52,50 +52,39 @@ A real-time chat application built with Next.js, Socket.io, and Redis. No login 
 
 ## Deployment to Vercel
 
-### Option 1: Using Vercel CLI
+⚠️ **Important:** Vercel's serverless functions do not support persistent WebSocket connections. See [DEPLOYMENT.md](./docs/DEPLOYMENT.md) for detailed deployment options.
 
-1. **Install Vercel CLI:**
+### Quick Start
 
+1. **Push code to GitHub:**
    ```bash
-   npm i -g vercel
+   git add .
+   git commit -m "Prepare for deployment"
+   git push origin main
    ```
 
-2. **Deploy:**
-
-   ```bash
-   vercel
-   ```
-
-3. **Set environment variables in Vercel Dashboard:**
-   - Go to your project settings
-   - Add `UPSTASH_REDIS_REST_URL` and `UPSTASH_REDIS_REST_TOKEN`
-
-### Option 2: Using Vercel Dashboard
-
-1. **Push your code to GitHub**
-
-2. **Import project in Vercel:**
+2. **Deploy via Vercel Dashboard:**
    - Go to [Vercel Dashboard](https://vercel.com/dashboard)
-   - Click "New Project"
+   - Click "Add New..." → "Project"
    - Import your GitHub repository
+   - Add environment variables:
+     - `UPSTASH_REDIS_REST_URL`
+     - `UPSTASH_REDIS_REST_TOKEN`
+   - Click "Deploy"
 
-3. **Configure environment variables:**
-   - In project settings, go to "Environment Variables"
-   - Add:
-     - `UPSTASH_REDIS_REST_URL` = your Upstash Redis REST URL
-     - `UPSTASH_REDIS_REST_TOKEN` = your Upstash Redis REST Token
+3. **For WebSocket support:** Deploy to a platform that supports WebSocket:
+   - **Render.com** (Recommended - 750 free hours/month) ⭐
+   - **Fly.io** (Free tier - 3GB storage)
+   - **Replit** (Free - easiest setup)
+   - See [DEPLOYMENT.md](./docs/DEPLOYMENT.md) for complete instructions
 
-4. **Deploy!**
+### Deployment Options
 
-### Important Note for WebSocket on Vercel
+- **Frontend Only (Vercel):** Fast CDN, but WebSocket won't work
+- **Full Stack (Railway/Render):** WebSocket works, single deployment
+- **Hybrid (Vercel + Railway):** Best of both worlds (recommended)
 
-Vercel's serverless functions have limitations with WebSocket connections. For production deployment, consider:
-
-1. **Using a separate WebSocket service** (like Pusher, Ably, or a dedicated WebSocket server)
-2. **Using Server-Sent Events (SSE)** instead of WebSocket
-3. **Deploying the WebSocket server separately** on a platform like Railway, Render, or Fly.io
-
-The current setup works great for local development. For production, you may need to adapt the WebSocket implementation based on your hosting choice.
+See [DEPLOYMENT.md](./docs/DEPLOYMENT.md) for detailed deployment guide.
 
 ## Project Structure
 

@@ -3,22 +3,51 @@
 import { useState, useEffect, useRef, useCallback } from 'react';
 import { getSocket } from '@/lib/socket';
 import type { Socket } from 'socket.io-client';
+import { getAvatarData } from '@/lib/avatar';
 
 interface Message {
   id: string;
   name: string;
   message: string;
   timestamp: number;
+  userId?: string;
+  initials?: string;
+  avatarColor?: string;
 }
+
+interface UserData {
+  id: string;
+  name: string;
+  joinedAt: number;
+}
+
+const USER_STORAGE_KEY = 'chat:user';
 
 export default function Chat() {
   const [name, setName] = useState('');
   const [nameSet, setNameSet] = useState(false);
+  const [userId, setUserId] = useState<string>('');
   const [messages, setMessages] = useState<Message[]>([]);
   const [inputMessage, setInputMessage] = useState('');
   const [socket, setSocket] = useState<Socket | null>(null);
   const [isConnected, setIsConnected] = useState(false);
   const messagesEndRef = useRef<HTMLDivElement>(null);
+
+  // Load user from localStorage on mount
+  useEffect(() => {
+    try {
+      const savedUser = localStorage.getItem(USER_STORAGE_KEY);
+      if (savedUser) {
+        const userData: UserData = JSON.parse(savedUser);
+        console.log('📦 Loaded user from localStorage:', userData);
+        setName(userData.name);
+        setUserId(userData.id);
+        setNameSet(true);
+      }
+    } catch (error) {
+      console.error('Error loading user from localStorage:', error);
+    }
+  }, []);
 
   const setupSocketListeners = useCallback((socketInstance: Socket) => {
     console.log('Setting up socket listeners, connected:', socketInstance.connected);
@@ -88,7 +117,7 @@ export default function Chat() {
         if (msgs.length > 0) {
           // Validate messages before setting
           const validMessages = msgs.filter((msg): msg is Message => {
-            const isValid = !!(msg && msg.id && msg.name && msg.message && msg.timestamp);
+            const isValid = !!(msg?.id && msg?.name && msg?.message && msg?.timestamp);
             if (!isValid) {
               console.warn('⚠️ Filtering out invalid message:', msg);
             }
@@ -127,7 +156,7 @@ export default function Chat() {
       console.log('📩 Received newMessage event:', msg);
       console.log('📩 Message details:', JSON.stringify(msg, null, 2));
 
-      if (msg && msg.id && msg.message) {
+      if (msg?.id && msg?.message) {
         setMessages((prev) => {
           // Check if this is the same message we sent optimistically
           // Match by name, message content, and timestamp (within 2 seconds)
@@ -185,7 +214,7 @@ export default function Chat() {
   }, []);
 
   useEffect(() => {
-    if (nameSet && !socket) {
+    if (nameSet && !socket && userId && name) {
       console.log('Setting up socket connection...');
       const socketInstance = getSocket();
       setSocket(socketInstance);
@@ -194,13 +223,36 @@ export default function Chat() {
       // This ensures we catch the initial 'messages' event
       setupSocketListeners(socketInstance);
 
+      // Identify user when socket connects
+      const handleIdentify = () => {
+        if (socketInstance.connected && userId && name) {
+          console.log('🔐 Identifying user:', userId, name);
+          socketInstance.emit('identify', { userId, name });
+        }
+      };
+
+      if (socketInstance.connected) {
+        handleIdentify();
+      } else {
+        socketInstance.once('connect', handleIdentify);
+      }
+
+      // Listen for session termination
+      socketInstance.on('session:terminated', (data: { reason: string }) => {
+        console.warn('⚠️ Session terminated:', data.reason);
+        alert(`Your session was terminated: ${data.reason}`);
+        socketInstance.disconnect();
+        setSocket(null);
+        setIsConnected(false);
+      });
+
       // Set up a one-time listener for initial messages as backup
       // This ensures we catch messages even if they arrive very early
       const initialMessagesHandler = (msgs: Message[]) => {
         console.log('📨 Initial messages received (one-time backup handler):', msgs.length);
         if (Array.isArray(msgs) && msgs.length > 0) {
           const validMessages = msgs.filter((msg): msg is Message => {
-            return !!(msg && msg.id && msg.name && msg.message && msg.timestamp);
+            return !!(msg?.id && msg?.name && msg?.message && msg?.timestamp);
           });
           if (validMessages.length > 0) {
             console.log('✅ Backup handler: Setting initial', validMessages.length, 'messages');
@@ -259,7 +311,7 @@ export default function Chat() {
         }
       };
     }
-  }, [nameSet, socket, setupSocketListeners]);
+  }, [nameSet, socket, setupSocketListeners, userId, name]);
 
   useEffect(() => {
     console.log('💬 Messages state updated:', messages.length, 'messages');
@@ -272,22 +324,45 @@ export default function Chat() {
   const handleSetName = (e: React.FormEvent) => {
     e.preventDefault();
     if (name.trim()) {
+      // Generate or use existing userId
+      let newUserId = userId;
+      if (!newUserId) {
+        // Generate a unique user ID
+        newUserId = `user-${Date.now()}-${Math.random().toString(36).substring(2, 11)}`;
+        setUserId(newUserId);
+      }
+
+      // Save user to localStorage
+      const userData: UserData = {
+        id: newUserId,
+        name: name.trim(),
+        joinedAt: Date.now(),
+      };
+
+      try {
+        localStorage.setItem(USER_STORAGE_KEY, JSON.stringify(userData));
+        console.log('💾 Saved user to localStorage:', userData);
+      } catch (error) {
+        console.error('Error saving user to localStorage:', error);
+      }
+
       setNameSet(true);
     }
   };
 
   const handleSendMessage = (e: React.FormEvent) => {
     e.preventDefault();
-    if (inputMessage.trim() && socket) {
+    if (inputMessage.trim() && socket && userId) {
+      const avatarData = getAvatarData(name);
       const messageData = {
         name,
         message: inputMessage.trim(),
+        userId,
       };
 
       console.log('📤 Sending message:', messageData);
       console.log('Socket connected:', socket.connected);
       console.log('Socket ID:', socket.id);
-      console.log('Socket listeners:', socket.listeners('message'));
 
       // Send the message
       socket.emit('message', messageData, (response: any) => {
@@ -305,13 +380,17 @@ export default function Chat() {
         name,
         message: messageText,
         timestamp: Date.now(),
+        userId,
+        initials: avatarData.initials,
+        avatarColor: avatarData.color,
       };
 
       console.log('✨ Adding optimistic message:', optimisticMessage);
       setMessages((prev) => [...prev, optimisticMessage]);
     } else {
-      console.warn('⚠️ Cannot send: no socket or empty message');
+      console.warn('⚠️ Cannot send: no socket, no userId, or empty message');
       console.log('Socket:', socket);
+      console.log('UserId:', userId);
       console.log('Input message:', inputMessage);
     }
   };
@@ -396,38 +475,63 @@ export default function Chat() {
                 </div>
               </div>
             ) : (
-              messages.map((msg) => (
-                <div
-                  key={msg.id}
-                  className={`flex ${msg.name === name ? 'justify-end' : 'justify-start'
-                    } animate-fade-in`}
-                >
+              messages.map((msg) => {
+                const isOwnMessage = msg.name === name || msg.userId === userId;
+                const avatarData = msg.initials && msg.avatarColor
+                  ? { initials: msg.initials, color: msg.avatarColor }
+                  : getAvatarData(msg.name);
+
+                return (
                   <div
-                    className={`max-w-xs lg:max-w-md px-4 py-3 rounded-2xl shadow-md ${msg.name === name
-                      ? 'bg-gradient-to-br from-blue-600 to-blue-700 text-white rounded-br-sm'
-                      : 'bg-gray-100 text-gray-800 rounded-bl-sm'
-                      }`}
+                    key={msg.id}
+                    className={`flex ${isOwnMessage ? 'justify-end' : 'justify-start'
+                      } animate-fade-in items-end gap-2`}
                   >
-                    <div className={`font-semibold text-xs mb-1.5 ${msg.name === name ? 'text-blue-100' : 'text-gray-600'
-                      }`}>
-                      {msg.name === name ? 'You' : msg.name}
-                    </div>
-                    <div className={`text-sm leading-relaxed ${msg.name === name ? 'text-white' : 'text-gray-800'
-                      }`}>
-                      {msg.message}
-                    </div>
+                    {!isOwnMessage && (
+                      <div
+                        className="flex-shrink-0 w-10 h-10 rounded-full flex items-center justify-center text-white font-semibold text-sm shadow-md"
+                        style={{ backgroundColor: avatarData.color }}
+                        title={msg.name}
+                      >
+                        {avatarData.initials}
+                      </div>
+                    )}
                     <div
-                      className={`text-xs mt-2 ${msg.name === name ? 'text-blue-100' : 'text-gray-500'
+                      className={`max-w-xs lg:max-w-md px-4 py-3 rounded-2xl shadow-md ${isOwnMessage
+                        ? 'bg-gradient-to-br from-blue-600 to-blue-700 text-white rounded-br-sm'
+                        : 'bg-gray-100 text-gray-800 rounded-bl-sm'
                         }`}
                     >
-                      {new Date(msg.timestamp).toLocaleTimeString([], {
-                        hour: '2-digit',
-                        minute: '2-digit'
-                      })}
+                      <div className={`font-semibold text-xs mb-1.5 ${isOwnMessage ? 'text-blue-100' : 'text-gray-600'
+                        }`}>
+                        {isOwnMessage ? 'You' : msg.name}
+                      </div>
+                      <div className={`text-sm leading-relaxed ${isOwnMessage ? 'text-white' : 'text-gray-800'
+                        }`}>
+                        {msg.message}
+                      </div>
+                      <div
+                        className={`text-xs mt-2 ${isOwnMessage ? 'text-blue-100' : 'text-gray-500'
+                          }`}
+                      >
+                        {new Date(msg.timestamp).toLocaleTimeString([], {
+                          hour: '2-digit',
+                          minute: '2-digit'
+                        })}
+                      </div>
                     </div>
+                    {isOwnMessage && (
+                      <div
+                        className="flex-shrink-0 w-10 h-10 rounded-full flex items-center justify-center text-white font-semibold text-sm shadow-md"
+                        style={{ backgroundColor: avatarData.color }}
+                        title={msg.name}
+                      >
+                        {avatarData.initials}
+                      </div>
+                    )}
                   </div>
-                </div>
-              ))
+                );
+              })
             )}
             <div ref={messagesEndRef} />
           </div>
