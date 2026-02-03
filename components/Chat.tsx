@@ -4,6 +4,21 @@ import { useState, useEffect, useRef, useCallback } from 'react';
 import { getSocket } from '@/lib/socket';
 import type { Socket } from 'socket.io-client';
 import { getAvatarData } from '@/lib/avatar';
+import EmojiPicker, { EmojiClickData, Theme } from 'emoji-picker-react';
+import { Virtuoso, VirtuosoHandle } from 'react-virtuoso';
+
+interface ReplyTo {
+  id: string;
+  name: string;
+  message: string;
+}
+
+type HeatLevel = 'calm' | 'active' | 'intense';
+
+interface HeatData {
+  level: HeatLevel;
+  count: number;
+}
 
 interface Message {
   id: string;
@@ -13,6 +28,8 @@ interface Message {
   userId?: string;
   initials?: string;
   avatarColor?: string;
+  replyTo?: ReplyTo;
+  imageUrl?: string;
 }
 
 interface UserData {
@@ -31,7 +48,18 @@ export default function Chat() {
   const [inputMessage, setInputMessage] = useState('');
   const [socket, setSocket] = useState<Socket | null>(null);
   const [isConnected, setIsConnected] = useState(false);
+  const [replyTo, setReplyTo] = useState<ReplyTo | null>(null);
+  const [showEmojiPicker, setShowEmojiPicker] = useState(false);
+  const [imagePreview, setImagePreview] = useState<string | null>(null);
+  const [heatLevel, setHeatLevel] = useState<HeatLevel>('calm');
+  const [isAtBottom, setIsAtBottom] = useState(true);
+  const [hasNewMessages, setHasNewMessages] = useState(false);
   const messagesEndRef = useRef<HTMLDivElement>(null);
+  const inputRef = useRef<HTMLInputElement>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
+  const emojiPickerRef = useRef<HTMLDivElement>(null);
+  const virtuosoRef = useRef<VirtuosoHandle>(null);
+  const prevMessageCountRef = useRef(0);
 
   // Load user from localStorage on mount
   useEffect(() => {
@@ -117,7 +145,8 @@ export default function Chat() {
         if (msgs.length > 0) {
           // Validate messages before setting
           const validMessages = msgs.filter((msg): msg is Message => {
-            const isValid = !!(msg?.id && msg?.name && msg?.message && msg?.timestamp);
+            // Message is valid if it has id, name, timestamp, and either message text or imageUrl
+            const isValid = !!(msg?.id && msg?.name && msg?.timestamp && (msg?.message || msg?.imageUrl));
             if (!isValid) {
               console.warn('⚠️ Filtering out invalid message:', msg);
             }
@@ -156,14 +185,14 @@ export default function Chat() {
       console.log('📩 Received newMessage event:', msg);
       console.log('📩 Message details:', JSON.stringify(msg, null, 2));
 
-      if (msg?.id && msg?.message) {
+      if (msg?.id && (msg?.message || msg?.imageUrl)) {
         setMessages((prev) => {
           // Check if this is the same message we sent optimistically
-          // Match by name, message content, and timestamp (within 2 seconds)
+          // Match by name, message content or image, and timestamp (within 2 seconds)
           const optimisticIndex = prev.findIndex(m =>
             m.id.startsWith('temp-') &&
             m.name === msg.name &&
-            m.message === msg.message &&
+            (m.message === msg.message || m.imageUrl === msg.imageUrl) &&
             Math.abs(m.timestamp - msg.timestamp) < 2000
           );
 
@@ -211,6 +240,12 @@ export default function Chat() {
     socketInstance.on('error', (error: { message: string }) => {
       console.error('Socket error in component:', error);
     });
+
+    // Handle heat level updates
+    socketInstance.on('heat:update', (data: HeatData) => {
+      console.log('🔥 Heat update:', data.level, 'count:', data.count);
+      setHeatLevel(data.level);
+    });
   }, []);
 
   useEffect(() => {
@@ -252,7 +287,7 @@ export default function Chat() {
         console.log('📨 Initial messages received (one-time backup handler):', msgs.length);
         if (Array.isArray(msgs) && msgs.length > 0) {
           const validMessages = msgs.filter((msg): msg is Message => {
-            return !!(msg?.id && msg?.name && msg?.message && msg?.timestamp);
+            return !!(msg?.id && msg?.name && msg?.timestamp && (msg?.message || msg?.imageUrl));
           });
           if (validMessages.length > 0) {
             console.log('✅ Backup handler: Setting initial', validMessages.length, 'messages');
@@ -294,6 +329,7 @@ export default function Chat() {
             socketInstance.off('error');
             socketInstance.off('connect');
             socketInstance.off('disconnect');
+            socketInstance.off('heat:update');
           }
         };
       }
@@ -308,6 +344,8 @@ export default function Chat() {
           socketInstance.off('connect');
           socketInstance.off('disconnect');
           socketInstance.off('socket:connected');
+          socketInstance.off('messageDeleted');
+          socketInstance.off('heat:update');
         }
       };
     }
@@ -352,12 +390,20 @@ export default function Chat() {
 
   const handleSendMessage = (e: React.FormEvent) => {
     e.preventDefault();
+    
+    // If there's an image preview, use the sendImage function instead
+    if (imagePreview) {
+      sendImage();
+      return;
+    }
+    
     if (inputMessage.trim() && socket && userId) {
       const avatarData = getAvatarData(name);
       const messageData = {
         name,
         message: inputMessage.trim(),
         userId,
+        replyTo: replyTo || undefined,
       };
 
       console.log('📤 Sending message:', messageData);
@@ -371,6 +417,7 @@ export default function Chat() {
 
       const messageText = inputMessage.trim();
       setInputMessage('');
+      setReplyTo(null);
 
       // Add optimistic update (show message immediately)
       // Use a unique temp ID that we can identify later
@@ -383,10 +430,20 @@ export default function Chat() {
         userId,
         initials: avatarData.initials,
         avatarColor: avatarData.color,
+        replyTo: replyTo || undefined,
       };
 
       console.log('✨ Adding optimistic message:', optimisticMessage);
       setMessages((prev) => [...prev, optimisticMessage]);
+      
+      // Scroll to bottom after sending own message
+      setTimeout(() => {
+        virtuosoRef.current?.scrollToIndex({
+          index: messages.length,
+          behavior: 'smooth',
+          align: 'end',
+        });
+      }, 50);
     } else {
       console.warn('⚠️ Cannot send: no socket, no userId, or empty message');
       console.log('Socket:', socket);
@@ -395,162 +452,419 @@ export default function Chat() {
     }
   };
 
+  const handleReply = (msg: Message) => {
+    setReplyTo({
+      id: msg.id,
+      name: msg.name,
+      message: msg.message,
+    });
+    inputRef.current?.focus();
+  };
+
+  const cancelReply = () => {
+    setReplyTo(null);
+  };
+
+  const onEmojiClick = (emojiData: EmojiClickData) => {
+    setInputMessage((prev) => prev + emojiData.emoji);
+    setShowEmojiPicker(false);
+    inputRef.current?.focus();
+  };
+
+  const handleImageSelect = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (file) {
+      // Check file size (max 5MB)
+      if (file.size > 5 * 1024 * 1024) {
+        alert('Image size must be less than 5MB');
+        return;
+      }
+
+      // Check file type
+      if (!file.type.startsWith('image/')) {
+        alert('Please select an image file');
+        return;
+      }
+
+      const reader = new FileReader();
+      reader.onloadend = () => {
+        setImagePreview(reader.result as string);
+      };
+      reader.readAsDataURL(file);
+    }
+  };
+
+  const cancelImage = () => {
+    setImagePreview(null);
+    if (fileInputRef.current) {
+      fileInputRef.current.value = '';
+    }
+  };
+
+  const sendImage = () => {
+    if (imagePreview && socket && userId) {
+      const avatarData = getAvatarData(name);
+      const messageData = {
+        name,
+        message: inputMessage.trim(),
+        userId,
+        replyTo: replyTo || undefined,
+        imageUrl: imagePreview,
+      };
+
+      console.log('📤 Sending image message');
+      socket.emit('message', messageData, (response: any) => {
+        console.log('📬 Image message acknowledgment:', response);
+      });
+
+      const messageText = inputMessage.trim();
+      setInputMessage('');
+      setReplyTo(null);
+      setImagePreview(null);
+      if (fileInputRef.current) {
+        fileInputRef.current.value = '';
+      }
+
+      // Add optimistic update
+      const tempId = `temp-${Date.now()}-${Math.random()}`;
+      const optimisticMessage: Message = {
+        id: tempId,
+        name,
+        message: messageText,
+        timestamp: Date.now(),
+        userId,
+        initials: avatarData.initials,
+        avatarColor: avatarData.color,
+        replyTo: replyTo || undefined,
+        imageUrl: imagePreview,
+      };
+
+      setMessages((prev) => [...prev, optimisticMessage]);
+      
+      // Scroll to bottom after sending own message
+      setTimeout(() => {
+        virtuosoRef.current?.scrollToIndex({
+          index: messages.length,
+          behavior: 'smooth',
+          align: 'end',
+        });
+      }, 50);
+    }
+  };
+
+  // Close emoji picker when clicking outside
+  useEffect(() => {
+    const handleClickOutside = (event: MouseEvent) => {
+      if (emojiPickerRef.current && !emojiPickerRef.current.contains(event.target as Node)) {
+        setShowEmojiPicker(false);
+      }
+    };
+
+    document.addEventListener('mousedown', handleClickOutside);
+    return () => document.removeEventListener('mousedown', handleClickOutside);
+  }, []);
+
+  // Handle new messages - scroll only if at bottom, otherwise show indicator
+  useEffect(() => {
+    const prevCount = prevMessageCountRef.current;
+    const currentCount = messages.length;
+    
+    // Only act if a new message was added (not on initial load or other changes)
+    if (currentCount > prevCount && prevCount > 0) {
+      if (isAtBottom) {
+        // User is at bottom, auto-scroll to new message
+        virtuosoRef.current?.scrollToIndex({
+          index: messages.length - 1,
+          behavior: 'smooth',
+          align: 'end',
+        });
+      } else {
+        // User is scrolled up and new message arrived, show indicator
+        setHasNewMessages(true);
+      }
+    }
+    
+    // Update the ref for next comparison
+    prevMessageCountRef.current = currentCount;
+  }, [messages.length, isAtBottom]);
+
+  // Scroll to bottom and clear indicator
+  const scrollToBottom = () => {
+    virtuosoRef.current?.scrollToIndex({
+      index: messages.length - 1,
+      behavior: 'smooth',
+      align: 'end',
+    });
+    setHasNewMessages(false);
+  };
+
+  // Clear new messages indicator when user scrolls to bottom
+  useEffect(() => {
+    if (isAtBottom) {
+      setHasNewMessages(false);
+    }
+  }, [isAtBottom]);
+
   if (!nameSet) {
     return (
-      <div className="min-h-screen flex items-center justify-center bg-gradient-to-br from-blue-500 via-purple-500 to-pink-500 p-4">
-        <div className="bg-white rounded-2xl shadow-2xl p-8 w-full max-w-md transform transition-all">
-          <div className="text-center mb-6">
-            <h1 className="text-4xl font-bold mb-2 bg-gradient-to-r from-blue-600 to-purple-600 bg-clip-text text-transparent">
-              Welcome to Chat
+      <div className="min-h-screen flex items-center justify-center bg-[#1e1e1e] p-4 sm:p-6">
+        <div className="w-full max-w-sm">
+          <div className="mb-6 sm:mb-8">
+            <h1 className="text-xl sm:text-2xl font-bold text-[#d4d4d4] tracking-tight">
+              🐝 BuzzChat
             </h1>
-            <p className="text-gray-600 text-sm">Enter your name to start chatting</p>
+            <p className="text-[#6d6d6d] text-xs sm:text-sm mt-1 font-mono">anonymous. ephemeral. real-time.</p>
           </div>
-          <form onSubmit={handleSetName} className="space-y-5">
+          <form onSubmit={handleSetName} className="space-y-4">
             <div>
-              <label htmlFor="name" className="block text-sm font-semibold text-gray-700 mb-2">
-                Your Name
+              <label htmlFor="name" className="block text-[10px] sm:text-xs font-mono text-[#9d9d9d] mb-2 uppercase tracking-wider">
+                Pick a name
               </label>
               <input
                 id="name"
                 type="text"
                 value={name}
                 onChange={(e) => setName(e.target.value)}
-                placeholder="Enter your name"
-                className="w-full px-4 py-3 border-2 border-gray-200 rounded-xl focus:ring-2 focus:ring-blue-500 focus:border-blue-500 outline-none transition-all placeholder:text-gray-400"
+                placeholder="anonymous_user"
+                className="w-full px-3 py-2.5 sm:py-3 bg-[#3c3c3c] border border-[#4c4c4c] text-[#d4d4d4] placeholder:text-[#6d6d6d] focus:border-[#d4a857] focus:outline-none transition-colors font-mono text-sm sm:text-base rounded"
                 autoFocus
               />
             </div>
             <button
               type="submit"
               disabled={!name.trim()}
-              className="w-full bg-gradient-to-r from-blue-600 to-purple-600 text-white py-3 rounded-xl font-semibold hover:from-blue-700 hover:to-purple-700 transition-all duration-200 shadow-lg hover:shadow-xl disabled:opacity-50 disabled:cursor-not-allowed transform hover:scale-[1.02]"
+              className="w-full bg-[#b8860b] text-white py-2.5 sm:py-3 font-mono font-medium hover:bg-[#d4a857] active:bg-[#d4a857] transition-colors disabled:opacity-30 disabled:cursor-not-allowed rounded text-sm sm:text-base"
             >
-              Start Chatting
+              Enter chat →
             </button>
           </form>
+          <p className="text-[#4d4d4d] text-[10px] sm:text-xs mt-4 sm:mt-6 font-mono">
+            messages expire after 1 hour
+          </p>
         </div>
       </div>
     );
   }
 
   return (
-    <div className="min-h-screen flex flex-col bg-gradient-to-br from-blue-500 via-purple-500 to-pink-500">
-      <div className="bg-white/20 backdrop-blur-md border-b border-white/30 p-4 shadow-lg">
-        <div className="max-w-4xl mx-auto flex justify-between items-center">
-          <div className="flex items-center gap-3">
-            <h1 className="text-2xl font-bold text-white drop-shadow-lg">💬 Chat Room</h1>
-            <div className={`flex items-center gap-2 px-3 py-1 rounded-full text-xs font-semibold ${isConnected
-              ? 'bg-green-500/80 text-white'
-              : 'bg-red-500/80 text-white'
-              }`}>
-              <span className={`w-2 h-2 rounded-full ${isConnected ? 'bg-green-200' : 'bg-red-200 animate-pulse'
-                }`}></span>
-              {isConnected ? 'Connected' : 'Connecting...'}
+    <div className={`h-screen w-screen flex justify-center bg-[#1e1e1e] heat-${heatLevel} overflow-hidden`}>
+      {/* Chat Container */}
+      <div className="w-full max-w-2xl flex flex-col h-full bg-[#1e1e1e] sm:border-x sm:border-[#3c3c3c]">
+        {/* Header */}
+        <header className="flex-shrink-0 bg-[#252526] border-b border-[#3c3c3c] px-3 sm:px-4 py-2 sm:py-3 flex justify-between items-center">
+          <div className="flex items-center gap-2 sm:gap-4">
+            <h1 className="text-base sm:text-lg font-bold text-[#d4d4d4]">🐝 BuzzChat</h1>
+            <div className="flex items-center gap-2 sm:gap-3">
+              <span className={`inline-flex items-center gap-1 sm:gap-1.5 text-[10px] sm:text-xs font-mono ${isConnected ? 'text-[#4ec9b0]' : 'text-[#f14c4c]'}`}>
+                <span className={`w-1.5 h-1.5 rounded-full ${isConnected ? 'bg-[#4ec9b0]' : 'bg-[#f14c4c] animate-pulse'}`}></span>
+                <span className="hidden xs:inline">{isConnected ? 'live' : 'connecting'}</span>
+              </span>
+              <span className={`heat-badge inline-flex items-center gap-1 sm:gap-1.5 px-1.5 sm:px-2 py-0.5 border rounded heat-badge-${heatLevel}`}>
+                {heatLevel}
+              </span>
             </div>
           </div>
-          <div className="bg-white/20 backdrop-blur-sm px-4 py-2 rounded-full">
-            <span className="text-sm text-white opacity-90">You are: </span>
-            <span className="font-semibold text-white">{name}</span>
+          <div className="text-xs sm:text-sm font-mono text-[#9d9d9d] truncate max-w-[100px] sm:max-w-none">
+            {name}
           </div>
-        </div>
-      </div>
+        </header>
 
-      <div className="flex-1 overflow-hidden max-w-4xl w-full mx-auto my-4 px-4">
-        <div className="bg-white rounded-2xl shadow-2xl h-full flex flex-col overflow-hidden">
-          <div className="flex-1 overflow-y-auto p-6 space-y-4 scroll-smooth">
-            {/* Debug: Show messages count */}
-            {process.env.NODE_ENV === 'development' && (
-              <div className="text-xs text-gray-400 mb-2">
-                Debug: {messages.length} message(s) in state
-              </div>
-            )}
-            {messages.length === 0 ? (
-              <div className="flex flex-col items-center justify-center h-full text-center">
-                <div className="text-6xl mb-4">👋</div>
-                <div className="text-gray-500 text-lg font-medium">
-                  No messages yet
-                </div>
-                <div className="text-gray-400 text-sm mt-2">
-                  Start the conversation!
-                </div>
-              </div>
-            ) : (
-              messages.map((msg) => {
+        {/* Messages */}
+        <div className="flex-1 overflow-hidden flex flex-col min-h-0 relative">
+          {messages.length === 0 ? (
+            <div className="flex-1 flex flex-col items-center justify-center text-center px-4">
+              <p className="text-[#6d6d6d] font-mono text-sm">no messages yet</p>
+              <p className="text-[#4d4d4d] font-mono text-xs mt-1">be the first to say something</p>
+            </div>
+          ) : (
+            <Virtuoso
+              ref={virtuosoRef}
+              data={messages}
+              className="flex-1 !overflow-x-hidden"
+              style={{ width: '100%' }}
+              initialTopMostItemIndex={messages.length - 1}
+              atBottomStateChange={(atBottom) => setIsAtBottom(atBottom)}
+              atBottomThreshold={100}
+              itemContent={(index, msg) => {
                 const isOwnMessage = msg.name === name || msg.userId === userId;
-                const avatarData = msg.initials && msg.avatarColor
-                  ? { initials: msg.initials, color: msg.avatarColor }
-                  : getAvatarData(msg.name);
 
                 return (
-                  <div
-                    key={msg.id}
-                    className={`flex ${isOwnMessage ? 'justify-end' : 'justify-start'
-                      } animate-fade-in items-end gap-2`}
-                  >
-                    {!isOwnMessage && (
-                      <div
-                        className="flex-shrink-0 w-10 h-10 rounded-full flex items-center justify-center text-white font-semibold text-sm shadow-md"
-                        style={{ backgroundColor: avatarData.color }}
-                        title={msg.name}
-                      >
-                        {avatarData.initials}
-                      </div>
-                    )}
-                    <div
-                      className={`max-w-xs lg:max-w-md px-4 py-3 rounded-2xl shadow-md ${isOwnMessage
-                        ? 'bg-gradient-to-br from-blue-600 to-blue-700 text-white rounded-br-sm'
-                        : 'bg-gray-100 text-gray-800 rounded-bl-sm'
-                        }`}
-                    >
-                      <div className={`font-semibold text-xs mb-1.5 ${isOwnMessage ? 'text-blue-100' : 'text-gray-600'
-                        }`}>
-                        {isOwnMessage ? 'You' : msg.name}
-                      </div>
-                      <div className={`text-sm leading-relaxed ${isOwnMessage ? 'text-white' : 'text-gray-800'
-                        }`}>
-                        {msg.message}
-                      </div>
-                      <div
-                        className={`text-xs mt-2 ${isOwnMessage ? 'text-blue-100' : 'text-gray-500'
+                  <div className={`py-1 sm:py-1.5 px-2 sm:px-4 flex ${isOwnMessage ? 'justify-end' : 'justify-start'}`}>
+                    <div className={`group flex items-start gap-1 max-w-[85%] sm:max-w-[70%] ${isOwnMessage ? 'flex-row-reverse' : 'flex-row'}`}>
+                      {/* Chat bubble */}
+                      <div className="flex flex-col">
+                        <div
+                          className={`msg-bubble px-2.5 sm:px-3 py-2 rounded overflow-hidden ${
+                            isOwnMessage 
+                              ? 'bg-[#3d3424] border-[#5c4d35]' 
+                              : 'bg-[#252526] border-[#3c3c3c]'
                           }`}
-                      >
-                        {new Date(msg.timestamp).toLocaleTimeString([], {
-                          hour: '2-digit',
-                          minute: '2-digit'
-                        })}
+                        >
+                          {/* Reply context */}
+                          {msg.replyTo && (
+                            <div className="mb-2 pl-2 border-l-2 border-[#d4a857]">
+                              <span className="text-[#d4a857] text-[10px] sm:text-xs font-mono">{msg.replyTo.name}</span>
+                              <p className="text-[#9d9d9d] text-[10px] sm:text-xs truncate">{msg.replyTo.message}</p>
+                            </div>
+                          )}
+                          
+                          {/* Sender name - only for others */}
+                          {!isOwnMessage && (
+                            <div className="mb-1">
+                              <span className="text-[10px] sm:text-xs font-mono font-semibold text-[#4ec9b0]">
+                                {msg.name}
+                              </span>
+                            </div>
+                          )}
+                          
+                          {/* Image */}
+                          {msg.imageUrl && (
+                            <div className="mb-1">
+                              <img
+                                src={msg.imageUrl}
+                                alt=""
+                                className={`max-w-full max-h-48 sm:max-h-64 cursor-pointer transition-all rounded ${
+                                  heatLevel === 'intense' ? 'heat-image-blur' : ''
+                                }`}
+                                onClick={() => window.open(msg.imageUrl, '_blank')}
+                              />
+                            </div>
+                          )}
+                          
+                          {/* Message */}
+                          {msg.message && (
+                            <p className="text-[#d4d4d4] text-[13px] sm:text-sm leading-relaxed break-all">
+                              {msg.message}
+                            </p>
+                          )}
+                        </div>
+                        
+                        {/* Time */}
+                        <div className={`mt-0.5 ${isOwnMessage ? 'text-right' : 'text-left'}`}>
+                          <span className="text-[#6d6d6d] text-[9px] sm:text-[10px] font-mono">
+                            {new Date(msg.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+                          </span>
+                        </div>
                       </div>
+                      
+                      {/* Reply button - side of bubble */}
+                      <button
+                        onClick={() => handleReply(msg)}
+                        className="p-1.5 text-[#6d6d6d] hover:text-[#d4a857] active:text-[#d4a857] transition-all opacity-0 group-hover:opacity-100 hover:bg-[#3c3c3c] rounded-full flex-shrink-0 mt-1"
+                        title="Reply"
+                      >
+                        <svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                          <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M3 10h10a8 8 0 018 8v2M3 10l6 6m-6-6l6-6" />
+                        </svg>
+                      </button>
                     </div>
-                    {isOwnMessage && (
-                      <div
-                        className="flex-shrink-0 w-10 h-10 rounded-full flex items-center justify-center text-white font-semibold text-sm shadow-md"
-                        style={{ backgroundColor: avatarData.color }}
-                        title={msg.name}
-                      >
-                        {avatarData.initials}
-                      </div>
-                    )}
                   </div>
                 );
-              })
-            )}
-            <div ref={messagesEndRef} />
-          </div>
+              }}
+            />
+          )}
+          
+          {/* New Messages Indicator */}
+          {hasNewMessages && (
+            <button
+              onClick={scrollToBottom}
+              className="absolute bottom-4 left-1/2 -translate-x-1/2 flex items-center gap-2 px-3 py-1.5 bg-[#d4a857] text-[#1e1e1e] rounded-full font-mono text-xs font-medium shadow-lg hover:bg-[#e5b968] transition-colors animate-bounce"
+            >
+              <svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M19 14l-7 7m0 0l-7-7m7 7V3" />
+              </svg>
+              New messages
+            </button>
+          )}
+      </div>
 
-          <form onSubmit={handleSendMessage} className="border-t border-gray-200 p-4 bg-gray-50">
-            <div className="flex gap-3">
+        {/* Input Area - Fixed at bottom */}
+        <div className="flex-shrink-0 bg-[#252526] border-t border-[#3c3c3c]">
+          <form onSubmit={handleSendMessage} className="p-2 sm:p-4">
+            {/* Reply preview */}
+            {replyTo && (
+              <div className="mb-2 sm:mb-3 flex items-center justify-between text-sm border-l-2 border-[#d4a857] pl-2 sm:pl-3 py-1 bg-[#2d2d30] rounded-r">
+                <div className="flex-1 min-w-0">
+                  <span className="text-[#d4a857] font-mono text-[10px] sm:text-xs">replying to {replyTo.name}</span>
+                  <p className="text-[#9d9d9d] text-[10px] sm:text-xs truncate">{replyTo.message}</p>
+                </div>
+                <button type="button" onClick={cancelReply} className="text-[#6d6d6d] hover:text-[#d4d4d4] text-xs px-2 flex-shrink-0">
+                  ✕
+                </button>
+              </div>
+            )}
+
+            {/* Image preview */}
+            {imagePreview && (
+              <div className="mb-2 sm:mb-3 flex items-center gap-2 sm:gap-3 p-2 bg-[#2d2d30] border border-[#3c3c3c] rounded">
+                <img src={imagePreview} alt="" className="w-12 h-12 sm:w-16 sm:h-16 object-cover rounded" />
+                <div className="flex-1">
+                  <p className="text-[#9d9d9d] text-[10px] sm:text-xs font-mono">image ready</p>
+                  <div className="flex gap-2 mt-1">
+                    <button type="button" onClick={sendImage} className="text-[10px] sm:text-xs font-mono text-[#d4a857] hover:underline">
+                      send
+                    </button>
+                    <button type="button" onClick={cancelImage} className="text-[10px] sm:text-xs font-mono text-[#6d6d6d] hover:text-[#d4d4d4]">
+                      cancel
+                    </button>
+                  </div>
+                </div>
+              </div>
+            )}
+
+            <div className="flex gap-1.5 sm:gap-2 items-center">
+              {/* Emoji */}
+              <div className="relative" ref={emojiPickerRef}>
+                <button
+                  type="button"
+                  onClick={() => setShowEmojiPicker(!showEmojiPicker)}
+                  className="p-1.5 sm:p-2 text-[#6d6d6d] hover:text-[#dcdcaa] active:text-[#dcdcaa] transition-colors rounded hover:bg-[#37373d]"
+                  title="emoji"
+                >
+                  <svg className="w-5 h-5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={1.5} d="M14.828 14.828a4 4 0 01-5.656 0M9 10h.01M15 10h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z" />
+                  </svg>
+                </button>
+                {showEmojiPicker && (
+                  <div className="absolute bottom-12 left-0 z-50">
+                    <EmojiPicker onEmojiClick={onEmojiClick} theme={Theme.DARK} width={280} height={350} />
+                  </div>
+                )}
+              </div>
+
+              {/* Image upload */}
+              <button
+                type="button"
+                onClick={() => fileInputRef.current?.click()}
+                className="p-1.5 sm:p-2 text-[#6d6d6d] hover:text-[#d4a857] active:text-[#d4a857] transition-colors rounded hover:bg-[#37373d]"
+                title="image"
+              >
+                <svg className="w-5 h-5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={1.5} d="M4 16l4.586-4.586a2 2 0 012.828 0L16 16m-2-2l1.586-1.586a2 2 0 012.828 0L20 14m-6-6h.01M6 20h12a2 2 0 002-2V6a2 2 0 00-2-2H6a2 2 0 00-2 2v12a2 2 0 002 2z" />
+                </svg>
+              </button>
+              <input ref={fileInputRef} type="file" accept="image/*" onChange={handleImageSelect} className="hidden" />
+
+              {/* Input */}
               <input
+                ref={inputRef}
                 type="text"
                 value={inputMessage}
                 onChange={(e) => setInputMessage(e.target.value)}
-                placeholder="Type a message..."
-                className="flex-1 px-4 py-3 border-2 border-gray-200 rounded-xl focus:ring-2 focus:ring-blue-500 focus:border-blue-500 outline-none transition-all placeholder:text-gray-400 bg-white"
+                placeholder={replyTo ? `reply...` : "message"}
+                className="chat-input flex-1 min-w-0 px-2.5 sm:px-3 py-2 bg-[#3c3c3c] border border-[#4c4c4c] text-[#d4d4d4] placeholder:text-[#6d6d6d] font-mono text-sm rounded"
               />
+
+              {/* Send */}
               <button
                 type="submit"
-                className="bg-gradient-to-r from-blue-600 to-purple-600 text-white px-8 py-3 rounded-xl font-semibold hover:from-blue-700 hover:to-purple-700 transition-all duration-200 disabled:opacity-50 disabled:cursor-not-allowed shadow-lg hover:shadow-xl transform hover:scale-105 disabled:hover:scale-100"
-                disabled={!inputMessage.trim()}
+                disabled={!inputMessage.trim() && !imagePreview}
+                className="px-3 sm:px-4 py-2 bg-[#b8860b] text-white font-mono text-sm font-medium hover:bg-[#d4a857] active:bg-[#d4a857] transition-colors disabled:opacity-30 disabled:cursor-not-allowed rounded flex-shrink-0"
               >
-                Send
+                <span className="hidden sm:inline">send</span>
+                <svg className="w-5 h-5 sm:hidden" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 19l9 2-9-18-9 18 9-2zm0 0v-8" />
+                </svg>
               </button>
             </div>
           </form>
