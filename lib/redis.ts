@@ -75,6 +75,8 @@ export interface Message {
 
 const MESSAGES_KEY = 'chat:messages';
 const MESSAGE_TTL = 3600; // 1 hour in seconds
+const SESSION_KEY_PREFIX = 'chat:session:';
+const SESSION_TTL = 3600; // 1 hour in seconds
 
 export async function addMessage(message: Message): Promise<void> {
   try {
