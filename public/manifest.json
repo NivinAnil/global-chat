@@ -1,0 +1,16 @@
+{
+  "name": "BuzzChat",
+  "short_name": "BuzzChat",
+  "description": "Anonymous, ephemeral, real-time chat",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#1e1e1e",
+  "theme_color": "#1e1e1e",
+  "icons": [
+    {
+      "src": "/favicon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml"
+    }
+  ]
+}

@@ -21,7 +21,7 @@ import { createServer } from 'http';
 import { parse } from 'url';
 import next from 'next';
 import { Server } from 'socket.io';
-import { getMessages, addMessage, Message, addActiveSession, removeActiveSession, isUserActive, getUserSession } from './lib/redis';
+import { getMessages, addMessage, Message, ReplyTo, addActiveSession, removeActiveSession, isUserActive, getUserSession, incrementActivity, toggleReaction } from './lib/redis';
 import { getAvatarData } from './lib/avatar';
 
 const dev = process.env.NODE_ENV !== 'production';
@@ -80,6 +80,38 @@ app.prepare().then(() => {
   // Store userId -> socketId mapping in memory for quick access
   const userIdToSocketId = new Map<string, string>();
   const socketIdToUserId = new Map<string, string>();
+
+  // Rate limiting: track message timestamps per user
+  const userMessageTimestamps = new Map<string, number[]>();
+  const RATE_LIMIT_WINDOW = 10000; // 10 seconds
+  const RATE_LIMIT_MAX = 10; // max 10 messages per window
+  const MAX_MESSAGE_LENGTH = 2000; // 2000 characters
+  const MAX_IMAGE_SIZE = 5 * 1024 * 1024; // 5MB in bytes (base64 is ~1.37x larger)
+
+  function isRateLimited(oderId: string): boolean {
+    const now = Date.now();
+    const timestamps = userMessageTimestamps.get(oderId) || [];
+    
+    // Filter out old timestamps
+    const recentTimestamps = timestamps.filter(t => now - t < RATE_LIMIT_WINDOW);
+    userMessageTimestamps.set(oderId, recentTimestamps);
+    
+    if (recentTimestamps.length >= RATE_LIMIT_MAX) {
+      return true;
+    }
+    
+    // Add current timestamp
+    recentTimestamps.push(now);
+    userMessageTimestamps.set(oderId, recentTimestamps);
+    return false;
+  }
+
+  // Broadcast member count to all clients
+  function broadcastMemberCount() {
+    const count = socketIdToUserId.size; // Only count identified users
+    console.log('👥 Broadcasting member count:', count);
+    io.emit('members:count', count);
+  }
 
   io.on('connection', async (socket) => {
     console.log('Client connected:', socket.id);
@@ -151,6 +183,9 @@ app.prepare().then(() => {
         }, 100); // Small delay to ensure listeners are set up
 
         socket.emit('identified', { success: true });
+        
+        // Broadcast updated member count
+        broadcastMemberCount();
       } catch (error) {
         console.error('❌ Error handling identify:', error);
         socket.emit('error', { message: 'Failed to identify user' });
@@ -180,37 +215,68 @@ app.prepare().then(() => {
     }, 200); // Slightly longer delay for fallback
 
     // Handle new message
-    socket.on('message', async (data: { name: string; message: string; userId?: string }, callback?: (response: any) => void) => {
+    socket.on('message', async (data: { name: string; message: string; userId?: string; replyTo?: ReplyTo; imageUrl?: string }, callback?: (response: any) => void) => {
       try {
-        console.log('📥 Server received message event:', data);
+        console.log('📥 Server received message event');
         console.log('📥 From socket:', socket.id);
         
-        if (!data || !data.name || !data.message) {
-          console.warn('⚠️ Invalid message data received:', data);
-          socket.emit('error', { message: 'Name and message are required' });
+        // Allow messages with either text or image
+        if (!data || !data.name || (!data.message && !data.imageUrl)) {
+          console.warn('⚠️ Invalid message data received');
+          socket.emit('error', { message: 'Name and message or image are required' });
           if (callback) callback({ success: false, error: 'Invalid data' });
           return;
         }
 
-        const userId = data.userId || (socket as any).userId;
+        const oderId = data.userId || (socket as any).userId;
         const userName = data.name.trim();
-        
+
+        // Rate limiting check
+        if (oderId && isRateLimited(oderId)) {
+          console.warn('⚠️ Rate limit exceeded for user:', oderId);
+          socket.emit('error', { message: 'Slow down! Too many messages.' });
+          if (callback) callback({ success: false, error: 'Rate limit exceeded' });
+          return;
+        }
+
+        // Message length check
+        if (data.message && data.message.length > MAX_MESSAGE_LENGTH) {
+          console.warn('⚠️ Message too long:', data.message.length);
+          socket.emit('error', { message: `Message too long. Max ${MAX_MESSAGE_LENGTH} characters.` });
+          if (callback) callback({ success: false, error: 'Message too long' });
+          return;
+        }
+
+        // Image size check (base64 string length)
+        if (data.imageUrl && data.imageUrl.length > MAX_IMAGE_SIZE * 1.4) {
+          console.warn('⚠️ Image too large');
+          socket.emit('error', { message: 'Image too large. Max 5MB.' });
+          if (callback) callback({ success: false, error: 'Image too large' });
+          return;
+        }
+
         // Generate avatar data
         const avatarData = getAvatarData(userName);
 
         const newMessage: Message = {
           id: `${Date.now()}-${Math.random()}`,
           name: userName,
-          message: data.message.trim(),
+          message: data.message?.trim() || '',
           timestamp: Date.now(),
-          userId: userId,
+          userId: oderId,
           initials: avatarData.initials,
           avatarColor: avatarData.color,
+          replyTo: data.replyTo,
+          imageUrl: data.imageUrl,
         };
 
         console.log('💾 Saving message to Redis:', newMessage);
         await addMessage(newMessage);
         console.log('✅ Message saved to Redis');
+        
+        // Track activity and get heat level
+        const heatData = await incrementActivity();
+        console.log('🔥 Heat level:', heatData.level, 'count:', heatData.count);
         
         // Broadcast to all clients (including the sender)
         const connectedClients = io.sockets.sockets.size;
@@ -229,6 +295,9 @@ app.prepare().then(() => {
         io.sockets.emit('newMessage', newMessage);
         console.log('✅ Also broadcasted via io.sockets.emit');
         
+        // Emit heat update to all clients
+        io.emit('heat:update', heatData);
+        
         if (callback) {
           callback({ success: true, messageId: newMessage.id });
         }
@@ -238,6 +307,32 @@ app.prepare().then(() => {
         if (callback) {
           callback({ success: false, error: 'Server error' });
         }
+      }
+    });
+
+    // Handle reactions
+    socket.on('reaction', async (data: { messageId: string; userId: string; emoji: string }, callback?: (response: any) => void) => {
+      try {
+        console.log('👍 Reaction received:', data);
+        
+        if (!data || !data.messageId || !data.userId || !data.emoji) {
+          socket.emit('error', { message: 'messageId, userId, and emoji are required' });
+          if (callback) callback({ success: false, error: 'Invalid data' });
+          return;
+        }
+
+        const updatedMessage = await toggleReaction(data.messageId, data.userId, data.emoji);
+        
+        if (updatedMessage) {
+          // Broadcast updated message to all clients
+          io.emit('messageUpdated', updatedMessage);
+          if (callback) callback({ success: true });
+        } else {
+          if (callback) callback({ success: false, error: 'Message not found' });
+        }
+      } catch (error) {
+        console.error('❌ Error handling reaction:', error);
+        if (callback) callback({ success: false, error: 'Server error' });
       }
     });
 
@@ -251,6 +346,9 @@ app.prepare().then(() => {
         await removeActiveSession(userId);
         userIdToSocketId.delete(userId);
         socketIdToUserId.delete(socket.id);
+        
+        // Broadcast updated member count
+        broadcastMemberCount();
       }
     });
 

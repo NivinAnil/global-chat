@@ -63,6 +63,17 @@ function getRedis(): Redis {
 
 const redis = getRedis();
 
+export interface ReplyTo {
+  id: string;
+  name: string;
+  message: string;
+}
+
+export interface Reaction {
+  emoji: string;
+  users: string[]; // userIds who reacted
+}
+
 export interface Message {
   id: string;
   name: string;
@@ -71,6 +82,9 @@ export interface Message {
   userId?: string;
   initials?: string;
   avatarColor?: string;
+  replyTo?: ReplyTo;
+  imageUrl?: string;
+  reactions?: { [emoji: string]: string[] }; // emoji -> userIds
 }
 
 const MESSAGES_KEY = 'chat:messages';
@@ -142,7 +156,8 @@ export async function getMessages(): Promise<Message[]> {
       };
     }).filter((msg): msg is Message => {
       // Filter out invalid messages
-      const isValid = !!(msg && msg.id && msg.name && msg.message && msg.timestamp);
+      // Message is valid if it has id, name, timestamp, and either message text or imageUrl
+      const isValid = !!(msg && msg.id && msg.name && msg.timestamp && (msg.message || msg.imageUrl));
       if (!isValid) {
         console.warn('⚠️ Filtered out invalid message:', msg);
       }
@@ -163,6 +178,77 @@ export async function clearMessages(): Promise<void> {
   } catch (error) {
     console.error('Error clearing messages from Redis:', error);
     throw error;
+  }
+}
+
+// Reaction Management
+export async function toggleReaction(messageId: string, userId: string, emoji: string): Promise<Message | null> {
+  try {
+    const messages = await redis.lrange(MESSAGES_KEY, 0, -1);
+    
+    if (!messages || messages.length === 0) {
+      return null;
+    }
+    
+    // Find the message
+    let messageIndex = -1;
+    let targetMessage: Message | null = null;
+    
+    for (let i = 0; i < messages.length; i++) {
+      const msg = messages[i];
+      let parsed: Message;
+      
+      if (typeof msg === 'object' && msg !== null) {
+        parsed = msg as Message;
+      } else if (typeof msg === 'string') {
+        parsed = JSON.parse(msg);
+      } else {
+        continue;
+      }
+      
+      if (parsed.id === messageId) {
+        messageIndex = i;
+        targetMessage = parsed;
+        break;
+      }
+    }
+    
+    if (messageIndex === -1 || !targetMessage) {
+      console.log('Message not found for reaction:', messageId);
+      return null;
+    }
+    
+    // Initialize reactions if not present
+    if (!targetMessage.reactions) {
+      targetMessage.reactions = {};
+    }
+    
+    // Toggle the reaction
+    if (!targetMessage.reactions[emoji]) {
+      targetMessage.reactions[emoji] = [];
+    }
+    
+    const userIndex = targetMessage.reactions[emoji].indexOf(userId);
+    if (userIndex === -1) {
+      // Add reaction
+      targetMessage.reactions[emoji].push(userId);
+    } else {
+      // Remove reaction
+      targetMessage.reactions[emoji].splice(userIndex, 1);
+      // Clean up empty arrays
+      if (targetMessage.reactions[emoji].length === 0) {
+        delete targetMessage.reactions[emoji];
+      }
+    }
+    
+    // Update message in Redis
+    await redis.lset(MESSAGES_KEY, messageIndex, JSON.stringify(targetMessage));
+    
+    console.log('✅ Reaction toggled:', emoji, 'on message:', messageId);
+    return targetMessage;
+  } catch (error) {
+    console.error('Error toggling reaction:', error);
+    return null;
   }
 }
 
@@ -222,6 +308,36 @@ export async function getUserSession(userId: string): Promise<SessionData | null
     console.error('Error getting user session:', error);
     return null;
   }
+}
+
+// Activity Tracking for Heatmap
+const ACTIVITY_KEY = 'room:global:activity';
+const ACTIVITY_TTL = 10; // 10 seconds
+
+export type HeatLevel = 'calm' | 'active' | 'intense';
+
+export interface HeatData {
+  level: HeatLevel;
+  count: number;
+}
+
+export async function incrementActivity(): Promise<HeatData> {
+  try {
+    const count = await redis.incr(ACTIVITY_KEY);
+    await redis.expire(ACTIVITY_KEY, ACTIVITY_TTL);
+    
+    const level = getHeatLevel(count);
+    return { level, count };
+  } catch (error) {
+    console.error('Error incrementing activity:', error);
+    return { level: 'calm', count: 0 };
+  }
+}
+
+export function getHeatLevel(count: number): HeatLevel {
+  if (count <= 5) return 'calm';
+  if (count <= 20) return 'active';
+  return 'intense';
 }
 
 export default redis;
