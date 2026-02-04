@@ -80,6 +80,8 @@ app.prepare().then(() => {
   // Store userId -> socketId mapping in memory for quick access
   const userIdToSocketId = new Map<string, string>();
   const socketIdToUserId = new Map<string, string>();
+  // Store userId -> user info for mentions and online list
+  const userIdToUserInfo = new Map<string, { name: string; socketId: string }>();
 
   // Rate limiting: track message timestamps per user
   const userMessageTimestamps = new Map<string, number[]>();
@@ -106,11 +108,20 @@ app.prepare().then(() => {
     return false;
   }
 
-  // Broadcast member count to all clients
+  // Get list of active users
+  function getActiveUsersList(): Array<{ userId: string; name: string }> {
+    return Array.from(userIdToUserInfo.entries()).map(([userId, info]) => ({
+      userId,
+      name: info.name
+    }));
+  }
+
+  // Broadcast member count and user list to all clients
   function broadcastMemberCount() {
     const count = socketIdToUserId.size; // Only count identified users
-    console.log('👥 Broadcasting member count:', count);
-    io.emit('members:count', count);
+    const users = getActiveUsersList();
+    console.log('👥 Broadcasting member count:', count, 'users:', users.length);
+    io.emit('members:update', { count, users });
   }
 
   io.on('connection', async (socket) => {
@@ -147,6 +158,7 @@ app.prepare().then(() => {
           // Clean up old session mapping
           userIdToSocketId.delete(userId);
           socketIdToUserId.delete(oldSocketId);
+          userIdToUserInfo.delete(userId);
           await removeActiveSession(userId);
         }
 
@@ -154,6 +166,7 @@ app.prepare().then(() => {
         await addActiveSession(userId, socket.id, name);
         userIdToSocketId.set(userId, socket.id);
         socketIdToUserId.set(socket.id, userId);
+        userIdToUserInfo.set(userId, { name, socketId: socket.id });
         
         // Store user info on socket for later use
         (socket as any).userId = userId;
@@ -258,6 +271,26 @@ app.prepare().then(() => {
         // Generate avatar data
         const avatarData = getAvatarData(userName);
 
+        // Parse mentions from message text
+        const mentionedUserIds: string[] = [];
+        if (data.message) {
+          // Match @ followed by name (handles names with spaces)
+          const mentionPattern = /@([^\s@]+(?:\s+[^\s@]+)*)/g;
+          const activeUsers = getActiveUsersList();
+          let match;
+          
+          while ((match = mentionPattern.exec(data.message)) !== null) {
+            const mentionedName = match[1].trim();
+            // Find exact match (case-insensitive)
+            const matchedUser = activeUsers.find(u => 
+              u.name.toLowerCase() === mentionedName.toLowerCase()
+            );
+            if (matchedUser && !mentionedUserIds.includes(matchedUser.userId)) {
+              mentionedUserIds.push(matchedUser.userId);
+            }
+          }
+        }
+
         const newMessage: Message = {
           id: `${Date.now()}-${Math.random()}`,
           name: userName,
@@ -268,6 +301,7 @@ app.prepare().then(() => {
           avatarColor: avatarData.color,
           replyTo: data.replyTo,
           imageUrl: data.imageUrl,
+          mentions: mentionedUserIds.length > 0 ? mentionedUserIds : undefined,
         };
 
         console.log('💾 Saving message to Redis:', newMessage);
@@ -297,6 +331,20 @@ app.prepare().then(() => {
         
         // Emit heat update to all clients
         io.emit('heat:update', heatData);
+        
+        // Notify mentioned users
+        if (mentionedUserIds.length > 0) {
+          mentionedUserIds.forEach(mentionedUserId => {
+            const mentionedSocketId = userIdToSocketId.get(mentionedUserId);
+            if (mentionedSocketId) {
+              io.to(mentionedSocketId).emit('user:mentioned', {
+                messageId: newMessage.id,
+                from: userName,
+                message: newMessage.message.substring(0, 50) // Preview
+              });
+            }
+          });
+        }
         
         if (callback) {
           callback({ success: true, messageId: newMessage.id });
@@ -346,6 +394,7 @@ app.prepare().then(() => {
         await removeActiveSession(userId);
         userIdToSocketId.delete(userId);
         socketIdToUserId.delete(socket.id);
+        userIdToUserInfo.delete(userId);
         
         // Broadcast updated member count
         broadcastMemberCount();

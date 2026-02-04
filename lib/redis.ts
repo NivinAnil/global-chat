@@ -85,6 +85,7 @@ export interface Message {
   replyTo?: ReplyTo;
   imageUrl?: string;
   reactions?: { [emoji: string]: string[] }; // emoji -> userIds
+  mentions?: string[]; // Array of userIds who were mentioned
 }
 
 const MESSAGES_KEY = 'chat:messages';
