@@ -794,7 +794,15 @@ export default function Chat() {
               <span className={`heat-badge inline-flex items-center gap-1 sm:gap-1.5 px-1.5 sm:px-2 py-0.5 border rounded heat-badge-${heatLevel}`}>
                 {heatLevel}
               </span>
-              {/* Online count */}
+              {/* Online count (NEW - ActiveUsersCount) */}
+              <div className="pl-1">
+                {/* Dynamically import to avoid SSR mismatches if needed */}
+                {/* @ts-ignore */}
+                {typeof window !== 'undefined' && require('./ActiveUsersCount').default && (
+                  require('./ActiveUsersCount').default({ count: onlineCount })
+                )}
+              </div>
+              {/* Old button/list implementation remains below for user list popover */}
               <div className="relative" ref={onlineListRef}>
                 <button
                   type="button"
