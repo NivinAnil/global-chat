@@ -30,6 +30,7 @@ interface Message {
   avatarColor?: string;
   replyTo?: ReplyTo;
   imageUrl?: string;
+  mentions?: string[];
 }
 
 interface UserData {
@@ -54,10 +55,19 @@ export default function Chat() {
   const [heatLevel, setHeatLevel] = useState<HeatLevel>('calm');
   const [isAtBottom, setIsAtBottom] = useState(true);
   const [hasNewMessages, setHasNewMessages] = useState(false);
+  const [onlineUsers, setOnlineUsers] = useState<Array<{ userId: string; name: string }>>([]);
+  const [onlineCount, setOnlineCount] = useState(0);
+  const [showOnlineList, setShowOnlineList] = useState(false);
+  const [mentionQuery, setMentionQuery] = useState('');
+  const [showMentionAutocomplete, setShowMentionAutocomplete] = useState(false);
+  const [mentionPosition, setMentionPosition] = useState<number | null>(null);
+  const [selectedMentionIndex, setSelectedMentionIndex] = useState(0);
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const emojiPickerRef = useRef<HTMLDivElement>(null);
+  const mentionAutocompleteRef = useRef<HTMLDivElement>(null);
+  const onlineListRef = useRef<HTMLDivElement>(null);
   const virtuosoRef = useRef<VirtuosoHandle>(null);
   const prevMessageCountRef = useRef(0);
 
@@ -246,7 +256,21 @@ export default function Chat() {
       console.log('🔥 Heat update:', data.level, 'count:', data.count);
       setHeatLevel(data.level);
     });
-  }, []);
+
+    // Handle online users update
+    socketInstance.on('members:update', (data: { count: number; users: Array<{ userId: string; name: string }> }) => {
+      console.log('👥 Members update:', data.count, 'users');
+      setOnlineCount(data.count);
+      // Exclude current user from list
+      setOnlineUsers(data.users.filter(u => u.userId !== userId));
+    });
+
+    // Handle mention notifications
+    socketInstance.on('user:mentioned', (data: { messageId: string; from: string; message: string }) => {
+      console.log('🔔 You were mentioned by', data.from);
+      // Optional: Could scroll to message or show notification
+    });
+  }, [userId]);
 
   useEffect(() => {
     if (nameSet && !socket && userId && name) {
@@ -386,6 +410,108 @@ export default function Chat() {
 
       setNameSet(true);
     }
+  };
+
+  // Filter users for autocomplete
+  const filteredUsers = mentionQuery
+    ? onlineUsers.filter(u => 
+        u.name.toLowerCase().includes(mentionQuery.toLowerCase())
+      ).slice(0, 7)
+    : onlineUsers.slice(0, 7);
+
+  // Insert mention into input
+  const insertMention = (userName: string) => {
+    if (mentionPosition !== null && inputRef.current) {
+      const before = inputMessage.substring(0, mentionPosition);
+      const after = inputMessage.substring(inputRef.current.selectionStart || inputMessage.length);
+      const newText = `${before}@${userName} ${after}`;
+      setInputMessage(newText);
+      setShowMentionAutocomplete(false);
+      setMentionQuery('');
+      setMentionPosition(null);
+      setSelectedMentionIndex(0);
+      setTimeout(() => {
+        inputRef.current?.focus();
+        const newPos = mentionPosition + userName.length + 2; // @ + name + space
+        inputRef.current?.setSelectionRange(newPos, newPos);
+      }, 0);
+    }
+  };
+
+  // Handle input change with mention detection
+  const handleInputChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const value = e.target.value;
+    setInputMessage(value);
+    
+    // Check for @ mention
+    const cursorPos = e.target.selectionStart || 0;
+    const textBeforeCursor = value.substring(0, cursorPos);
+    const lastAtIndex = textBeforeCursor.lastIndexOf('@');
+    
+    if (lastAtIndex !== -1) {
+      const textAfterAt = textBeforeCursor.substring(lastAtIndex + 1);
+      // Check if there's a space after @ (mention ended)
+      if (textAfterAt.includes(' ')) {
+        setShowMentionAutocomplete(false);
+        setMentionQuery('');
+        setMentionPosition(null);
+      } else {
+        setMentionQuery(textAfterAt);
+        setMentionPosition(lastAtIndex);
+        setShowMentionAutocomplete(true);
+        setSelectedMentionIndex(0);
+      }
+    } else {
+      setShowMentionAutocomplete(false);
+      setMentionQuery('');
+      setMentionPosition(null);
+    }
+  };
+
+  // Parse message with mentions for safe rendering
+  const parseMessageWithMentions = (text: string, messageMentions?: string[]): React.ReactNode[] => {
+    if (!text) return [];
+    
+    const parts: React.ReactNode[] = [];
+    const mentionPattern = /@([^\s@]+(?:\s+[^\s@]+)*)/g;
+    let lastIndex = 0;
+    let match;
+    
+    while ((match = mentionPattern.exec(text)) !== null) {
+      // Add text before mention
+      if (match.index > lastIndex) {
+        parts.push(text.substring(lastIndex, match.index));
+      }
+      
+      // Check if it's a valid mention (any user in mentions array)
+      const mentionedName = match[1].trim();
+      // Check if any user (current or online) with this name has their userId in the mentions array
+      const isMention = messageMentions && messageMentions.length > 0 && 
+        ((name.toLowerCase() === mentionedName.toLowerCase() && messageMentions.includes(userId)) || // Current user
+         onlineUsers.some(u => 
+           u.name.toLowerCase() === mentionedName.toLowerCase() && 
+           messageMentions.includes(u.userId)
+         ));
+      
+      if (isMention) {
+        parts.push(
+          <span key={match.index} className="text-[#d4a857] font-semibold">
+            @{mentionedName}
+          </span>
+        );
+      } else {
+        parts.push(`@${mentionedName}`);
+      }
+      
+      lastIndex = match.index + match[0].length;
+    }
+    
+    // Add remaining text
+    if (lastIndex < text.length) {
+      parts.push(text.substring(lastIndex));
+    }
+    
+    return parts.length > 0 ? parts : [text];
   };
 
   const handleSendMessage = (e: React.FormEvent) => {
@@ -558,6 +684,12 @@ export default function Chat() {
       if (emojiPickerRef.current && !emojiPickerRef.current.contains(event.target as Node)) {
         setShowEmojiPicker(false);
       }
+      if (mentionAutocompleteRef.current && !mentionAutocompleteRef.current.contains(event.target as Node)) {
+        setShowMentionAutocomplete(false);
+      }
+      if (onlineListRef.current && !onlineListRef.current.contains(event.target as Node)) {
+        setShowOnlineList(false);
+      }
     };
 
     document.addEventListener('mousedown', handleClickOutside);
@@ -662,6 +794,46 @@ export default function Chat() {
               <span className={`heat-badge inline-flex items-center gap-1 sm:gap-1.5 px-1.5 sm:px-2 py-0.5 border rounded heat-badge-${heatLevel}`}>
                 {heatLevel}
               </span>
+              {/* Online count (NEW - ActiveUsersCount) */}
+              <div className="pl-1">
+                {/* Dynamically import to avoid SSR mismatches if needed */}
+                {/* @ts-ignore */}
+                {typeof window !== 'undefined' && require('./ActiveUsersCount').default && (
+                  require('./ActiveUsersCount').default({ count: onlineCount })
+                )}
+              </div>
+              {/* Old button/list implementation remains below for user list popover */}
+              <div className="relative" ref={onlineListRef}>
+                <button
+                  type="button"
+                  onClick={() => setShowOnlineList(!showOnlineList)}
+                  className="inline-flex items-center gap-1 sm:gap-1.5 text-[10px] sm:text-xs font-mono text-[#9d9d9d] hover:text-[#d4d4d4] transition-colors"
+                >
+                  <span className="w-1.5 h-1.5 rounded-full bg-[#4ec9b0]"></span>
+                  {onlineCount} online
+                </button>
+                
+                {showOnlineList && (
+                  <div className="absolute top-full left-0 mt-2 bg-[#252526] border border-[#3c3c3c] rounded shadow-lg p-2 min-w-[200px] max-h-[300px] overflow-y-auto z-50">
+                    <div className="text-[10px] font-mono text-[#6d6d6d] mb-2 uppercase">Online Users</div>
+                    {onlineUsers.length === 0 ? (
+                      <div className="text-[#6d6d6d] text-xs font-mono py-2">No other users online</div>
+                    ) : (
+                      onlineUsers.map(user => (
+                        <div key={user.userId} className="flex items-center gap-2 py-1 px-2 hover:bg-[#2d2d30] rounded">
+                          <div 
+                            className="w-6 h-6 rounded-full flex items-center justify-center text-xs font-mono"
+                            style={{ backgroundColor: getAvatarData(user.name).color + '40', color: getAvatarData(user.name).color }}
+                          >
+                            {getAvatarData(user.name).initials}
+                          </div>
+                          <span className="text-[#d4d4d4] text-xs">{user.name}</span>
+                        </div>
+                      ))
+                    )}
+                  </div>
+                )}
+              </div>
             </div>
           </div>
           <div className="text-xs sm:text-sm font-mono text-[#9d9d9d] truncate max-w-[100px] sm:max-w-none">
@@ -734,7 +906,7 @@ export default function Chat() {
                           {/* Message */}
                           {msg.message && (
                             <p className="text-[#d4d4d4] text-[13px] sm:text-sm leading-relaxed break-all">
-                              {msg.message}
+                              {parseMessageWithMentions(msg.message, msg.mentions)}
                             </p>
                           )}
                         </div>
@@ -846,14 +1018,64 @@ export default function Chat() {
               <input ref={fileInputRef} type="file" accept="image/*" onChange={handleImageSelect} className="hidden" />
 
               {/* Input */}
-              <input
-                ref={inputRef}
-                type="text"
-                value={inputMessage}
-                onChange={(e) => setInputMessage(e.target.value)}
-                placeholder={replyTo ? `reply...` : "message"}
-                className="chat-input flex-1 min-w-0 px-2.5 sm:px-3 py-2 bg-[#3c3c3c] border border-[#4c4c4c] text-[#d4d4d4] placeholder:text-[#6d6d6d] font-mono text-sm rounded"
-              />
+              <div className="flex-1 min-w-0 relative">
+                <input
+                  ref={inputRef}
+                  type="text"
+                  value={inputMessage}
+                  onChange={handleInputChange}
+                  onKeyDown={(e) => {
+                    if (showMentionAutocomplete && filteredUsers.length > 0) {
+                      if (e.key === 'ArrowDown') {
+                        e.preventDefault();
+                        setSelectedMentionIndex(prev => 
+                          prev < filteredUsers.length - 1 ? prev + 1 : prev
+                        );
+                      } else if (e.key === 'ArrowUp') {
+                        e.preventDefault();
+                        setSelectedMentionIndex(prev => prev > 0 ? prev - 1 : 0);
+                      } else if (e.key === 'Enter' && filteredUsers[selectedMentionIndex]) {
+                        e.preventDefault();
+                        insertMention(filteredUsers[selectedMentionIndex].name);
+                      } else if (e.key === 'Escape') {
+                        setShowMentionAutocomplete(false);
+                      }
+                    }
+                  }}
+                  placeholder={replyTo ? `reply...` : "message"}
+                  className="chat-input w-full px-2.5 sm:px-3 py-2 bg-[#3c3c3c] border border-[#4c4c4c] text-[#d4d4d4] placeholder:text-[#6d6d6d] font-mono text-sm rounded"
+                />
+                
+                {/* Mention Autocomplete */}
+                {showMentionAutocomplete && filteredUsers.length > 0 && (
+                  <div 
+                    ref={mentionAutocompleteRef}
+                    className="absolute bottom-full left-0 mb-2 bg-[#252526] border border-[#3c3c3c] rounded shadow-lg max-h-[200px] overflow-y-auto z-50 min-w-[200px]"
+                  >
+                    {filteredUsers.map((user, index) => (
+                      <button
+                        key={user.userId}
+                        type="button"
+                        onClick={() => insertMention(user.name)}
+                        onMouseEnter={() => setSelectedMentionIndex(index)}
+                        className={`w-full text-left px-3 py-2 flex items-center gap-2 transition-colors ${
+                          index === selectedMentionIndex 
+                            ? 'bg-[#2d2d30]' 
+                            : 'hover:bg-[#2d2d30]'
+                        }`}
+                      >
+                        <div 
+                          className="w-6 h-6 rounded-full flex items-center justify-center text-xs font-mono flex-shrink-0"
+                          style={{ backgroundColor: getAvatarData(user.name).color + '40', color: getAvatarData(user.name).color }}
+                        >
+                          {getAvatarData(user.name).initials}
+                        </div>
+                        <span className="text-[#d4d4d4] text-sm truncate">{user.name}</span>
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
 
               {/* Send */}
               <button
